@@ -111,7 +111,7 @@ The engine stores this configuration only. The connector's database schema, rows
 | POST | `/api/nodes` | Create a node |
 | PUT/DELETE | `/api/nodes/{node_id}` | Update or delete a node |
 | POST | `/api/execute-node` | Run one node with given inputs |
-| POST | `/api/chat` | Chat turn through a project's LLM and nodes |
+| POST | `/api/chat` | Chat turn through a project's LLM and nodes. Continues a conversation only by its `conversation_id` or the caller's `session_id`; otherwise starts a new one |
 | GET | `/api/llm-providers`, `/api/llm-providers/catalog` | LLM provider management |
 | GET | `/api/stats`, `/metrics` | Metrics |
 

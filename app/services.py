@@ -958,6 +958,7 @@ def _build_cache_key(
     *,
     runtime: str = "javascript",
     http_config: Optional[Dict[str, Any]] = None,
+    conversation_id: Optional[str] = None,
 ) -> str:
     payload = json.dumps(
         {
@@ -967,6 +968,10 @@ def _build_cache_key(
             "tool_code": tool_code,
             "http_config": http_config,
             "input_data": input_data,
+            # Results are reused only within one conversation. Otherwise a second
+            # person making the same request would get the first one's result,
+            # and their own action would never run.
+            "conversation_id": conversation_id,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -1121,6 +1126,7 @@ async def execute_named_node(
         input_data,
         runtime=runtime,
         http_config=http_config,
+        conversation_id=conversation_id,
     )
     cached_response = await _get_cached_response(cache_key)
     if cached_response:
@@ -1709,6 +1715,59 @@ async def generate_llm_response(
     return response
 
 
+async def resolve_chat_conversation(
+    chat_request: ChatRequest,
+) -> tuple[Dict[str, Any], bool]:
+    """Pick the conversation a chat message belongs to, for both engine modes.
+
+    Returns the conversation and whether it was recovered from the session. An
+    existing conversation is only continued when the caller identifies it:
+
+    * by ``conversation_id``, if it belongs to this project and does not belong
+      to a different session than the one sent, or
+    * by ``session_id``, which continues that session's latest conversation.
+
+    Anything else starts a new conversation. It must never fall back to "the
+    latest conversation in the project": that can be another person's chat.
+    """
+    project_api_id = chat_request.project_api_id
+    session_id = chat_request.session_id
+    conversation: Optional[Dict[str, Any]] = None
+    recovered = False
+
+    if chat_request.conversation_id and not chat_request.force_new:
+        conversation = await conversations_collection.find_one(
+            {
+                "conversation_id": chat_request.conversation_id,
+                "project_api_id": project_api_id,
+            }
+        )
+        owner = (conversation or {}).get("session_id")
+        if session_id and owner and owner != session_id:
+            conversation = None
+    if not conversation and session_id and not chat_request.force_new:
+        latest = (
+            await conversations_collection.find(
+                {"project_api_id": project_api_id, "session_id": session_id}
+            )
+            .sort("created_at", -1)
+            .limit(1)
+            .to_list(length=1)
+        )
+        if latest:
+            conversation = latest[0]
+            recovered = True
+    if not conversation:
+        conversation = await create_conversation(project_api_id, session_id=session_id)
+    elif session_id and not conversation.get("session_id"):
+        await conversations_collection.update_one(
+            {"_id": conversation["_id"]},
+            {"$set": {"session_id": session_id, "updated_at": utc_now()}},
+        )
+        conversation["session_id"] = session_id
+    return conversation, recovered
+
+
 async def build_chat_response(chat_request: ChatRequest) -> ChatResponse:
     project = await get_project_document(chat_request.project_api_id)
     if project.get("engine_mode") == "graph":
@@ -1718,37 +1777,7 @@ async def build_chat_response(chat_request: ChatRequest) -> ChatResponse:
 
         return await run_graph_chat(chat_request, project)
     nodes = await get_nodes_by_project_document(chat_request.project_api_id)
-    conversation: Optional[Dict[str, Any]] = None
-    recovery_used = False
-
-    if chat_request.conversation_id and not chat_request.force_new:
-        conversation = await conversations_collection.find_one(
-            {"conversation_id": chat_request.conversation_id}
-        )
-        recovery_used = conversation is None
-    if not conversation and not chat_request.force_new:
-        query: Dict[str, Any] = {"project_api_id": chat_request.project_api_id}
-        if chat_request.session_id:
-            query["session_id"] = chat_request.session_id
-        latest = (
-            await conversations_collection.find(query)
-            .sort("created_at", -1)
-            .limit(1)
-            .to_list(length=1)
-        )
-        if latest:
-            conversation = latest[0]
-            recovery_used = True
-    if not conversation:
-        conversation = await create_conversation(
-            chat_request.project_api_id, session_id=chat_request.session_id
-        )
-    elif chat_request.session_id and not conversation.get("session_id"):
-        await conversations_collection.update_one(
-            {"_id": conversation["_id"]},
-            {"$set": {"session_id": chat_request.session_id, "updated_at": utc_now()}},
-        )
-        conversation["session_id"] = chat_request.session_id
+    conversation, recovery_used = await resolve_chat_conversation(chat_request)
 
     conversation.setdefault("messages", [])
     user_message = {
@@ -1800,7 +1829,8 @@ async def build_chat_response(chat_request: ChatRequest) -> ChatResponse:
         initial_messages.append(user_message)
         conversation = await create_conversation(
             chat_request.project_api_id,
-            session_id=chat_request.session_id,
+            # The caller may have sent only a conversation_id; keep the owner.
+            session_id=chat_request.session_id or conversation.get("session_id"),
             reset_from=conversation["conversation_id"],
             preserved_context=preserved_context,
             initial_messages=initial_messages,

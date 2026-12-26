@@ -169,40 +169,6 @@ async def build_project_graph(
     )
 
 
-async def _resolve_conversation(chat_request: ChatRequest) -> Dict[str, Any]:
-    from app.database import conversations_collection
-    from app.services import create_conversation
-
-    conversation: Optional[Dict[str, Any]] = None
-    if chat_request.conversation_id and not chat_request.force_new:
-        conversation = await conversations_collection.find_one(
-            {
-                "conversation_id": chat_request.conversation_id,
-                "project_api_id": chat_request.project_api_id,
-            }
-        )
-    # Recovery by session only: never fall back to another session's thread.
-    if not conversation and not chat_request.force_new and chat_request.session_id:
-        latest = (
-            await conversations_collection.find(
-                {
-                    "project_api_id": chat_request.project_api_id,
-                    "session_id": chat_request.session_id,
-                }
-            )
-            .sort("created_at", -1)
-            .limit(1)
-            .to_list(length=1)
-        )
-        conversation = latest[0] if latest else None
-    if not conversation:
-        conversation = await create_conversation(
-            chat_request.project_api_id, session_id=chat_request.session_id
-        )
-    conversation.setdefault("messages", [])
-    return conversation
-
-
 def _pending_interrupt(snapshot: Any) -> Optional[Dict[str, Any]]:
     for item in getattr(snapshot, "interrupts", None) or ():
         value = getattr(item, "value", None)
@@ -300,10 +266,15 @@ async def _finish_turn(
 
 
 async def run_graph_chat(chat_request: ChatRequest, project: Dict[str, Any]) -> ChatResponse:
-    from app.services import get_nodes_by_project_document, utc_now
+    from app.services import (
+        get_nodes_by_project_document,
+        resolve_chat_conversation,
+        utc_now,
+    )
 
     nodes = await get_nodes_by_project_document(project["project_api_id"])
-    conversation = await _resolve_conversation(chat_request)
+    conversation, _ = await resolve_chat_conversation(chat_request)
+    conversation.setdefault("messages", [])
     conversation_id = conversation["conversation_id"]
     graph = await build_project_graph(
         project, nodes, conversation_id, checkpointer=get_checkpointer()
