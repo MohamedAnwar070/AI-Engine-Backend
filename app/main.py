@@ -66,7 +66,9 @@ async def lifespan(app: FastAPI):
         extra={"event": "app_config_loaded"},
     )
     await startup_background_services()
-    yield
+    # The MCP HTTP transport keeps a task group alive for the app's lifetime.
+    async with app.state.mcp_http.lifespan():
+        yield
     await shutdown_background_services()
 
 
@@ -284,6 +286,13 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(api_router)
+
+    # Model Context Protocol endpoint (streamable HTTP). Guarded inside the
+    # ASGI app by the bearer token and the "mcp:use" permission.
+    from app.mcp_server.http import McpHttpApp
+
+    app.state.mcp_http = McpHttpApp()
+    app.mount("/mcp", app.state.mcp_http)
     return app
 
 
