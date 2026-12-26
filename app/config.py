@@ -92,6 +92,20 @@ class Config:
     RUNTIME_IDLE_TTL_SECONDS = int(os.getenv("RUNTIME_IDLE_TTL_SECONDS", "300"))
     CONVERSATION_MESSAGE_LIMIT = int(os.getenv("CONVERSATION_MESSAGE_LIMIT", "60"))
 
+    # --- Graph mode (LangGraph) ---
+    # Max model turns per specialist per user message (tool-calling loop bound).
+    AGENT_MAX_STEPS = int(os.getenv("AGENT_MAX_STEPS", "6"))
+    # Max supervisor -> specialist handoffs per user message.
+    AGENT_MAX_HANDOFFS = int(os.getenv("AGENT_MAX_HANDOFFS", "4"))
+    # Messages of history sent to the model on each step.
+    AGENT_HISTORY_MESSAGES = int(os.getenv("AGENT_HISTORY_MESSAGES", "30"))
+    AGENT_CHECKPOINT_COLLECTION = os.getenv(
+        "AGENT_CHECKPOINT_COLLECTION", "agent_checkpoints"
+    )
+    AGENT_CHECKPOINT_WRITES_COLLECTION = os.getenv(
+        "AGENT_CHECKPOINT_WRITES_COLLECTION", "agent_checkpoint_writes"
+    )
+
     # CORS Configuration
     ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*").split(",")
 

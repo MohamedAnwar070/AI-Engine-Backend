@@ -1,0 +1,96 @@
+"""Expose Perfect Engine nodes as LangChain tools.
+
+Each stored node becomes a ``StructuredTool`` whose argument schema is built
+from the node's declared inputs. Calling the tool runs the node through the
+engine's existing execution path (``execute_named_node``), so the result
+cache, retries, execution history and all three runtimes are reused.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, List, Optional, Tuple, Type
+
+from langchain_core.tools import BaseTool, StructuredTool
+from pydantic import BaseModel, Field, create_model
+
+_TYPE_MAP: Dict[str, Any] = {
+    "string": str,
+    "number": float,
+    "integer": int,
+    "boolean": bool,
+    "array": List[Any],
+    "object": Dict[str, Any],
+}
+
+# Metadata key marking a tool that needs a human decision before it runs.
+REQUIRES_APPROVAL = "requires_approval"
+TOOL_SOURCE = "source"
+
+
+def build_args_schema(node: Dict[str, Any]) -> Type[BaseModel]:
+    """Pydantic model for a node's inputs, used as the tool's JSON schema."""
+    inputs = ((node.get("node_schema") or {}).get("inputs")) or {}
+    fields: Dict[str, Any] = {}
+    for name, declared in inputs.items():
+        python_type = _TYPE_MAP.get(str(declared).lower(), str)
+        fields[name] = (python_type, Field(..., description=f"{name} ({declared})"))
+    return create_model(f"{node['name']}Args", **fields)
+
+
+def _to_text(result: Any, limit: int = 6000) -> str:
+    try:
+        text = json.dumps(result, ensure_ascii=False, default=str)
+    except Exception:
+        text = str(result)
+    return text if len(text) <= limit else text[:limit] + "...(truncated)"
+
+
+def node_to_tool(
+    node: Dict[str, Any], *, project_api_id: str, conversation_id: Optional[str]
+) -> BaseTool:
+    node_name = node["name"]
+
+    async def _run(**kwargs: Any) -> Tuple[str, Dict[str, Any]]:
+        # Imported here: app.services imports this package lazily.
+        from app.services import execute_named_node
+
+        response = await execute_named_node(
+            project_api_id,
+            node_name,
+            kwargs,
+            source="chat",
+            conversation_id=conversation_id,
+        )
+        artifact = {
+            "node_name": node_name,
+            "result": response.result,
+            "metadata": response.metadata.model_dump(mode="json"),
+        }
+        # (content for the model, artifact kept on the ToolMessage)
+        return _to_text(response.result), artifact
+
+    return StructuredTool.from_function(
+        coroutine=_run,
+        name=node_name,
+        description=(node.get("description") or node_name)[:1000],
+        args_schema=build_args_schema(node),
+        response_format="content_and_artifact",
+        metadata={
+            REQUIRES_APPROVAL: bool(node.get("requires_approval", False)),
+            TOOL_SOURCE: "node",
+        },
+    )
+
+
+def nodes_to_tools(
+    nodes: List[Dict[str, Any]], *, project_api_id: str, conversation_id: Optional[str]
+) -> List[BaseTool]:
+    return [
+        node_to_tool(node, project_api_id=project_api_id, conversation_id=conversation_id)
+        for node in nodes
+    ]
+
+
+def tool_requires_approval(tool: BaseTool) -> bool:
+    return bool((tool.metadata or {}).get(REQUIRES_APPROVAL, False))

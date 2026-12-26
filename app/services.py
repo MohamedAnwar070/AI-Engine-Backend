@@ -118,6 +118,9 @@ def project_to_document(project: ProjectCreate) -> Dict[str, Any]:
         "description": project.description,
         "llm_prompt": project.llm_prompt,
         "llm_config": project.llm_config.model_dump(by_alias=True),
+        "engine_mode": project.engine_mode,
+        "agents": [agent.model_dump() for agent in project.agents],
+        "mcp_servers": [server.model_dump() for server in project.mcp_servers],
         "created_at": now,
         "updated_at": now,
     }
@@ -138,6 +141,7 @@ def node_to_document(node: NodeCreate) -> Dict[str, Any]:
         ),
         "is_root": node.is_root,
         "dependencies": node.dependencies,
+        "requires_approval": node.requires_approval,
         "created_at": now,
         "updated_at": now,
     }
@@ -348,6 +352,21 @@ async def startup_background_services() -> None:
         _test_run_workers.append(task)
 
 
+async def start_execution_services() -> None:
+    """Start only what node execution needs (cache backend + runtime pools).
+
+    Used by standalone processes such as the MCP stdio server, which execute
+    nodes but do not serve HTTP or run the test queue.
+    """
+    await _orchestration.startup()
+    await _runtime_registry.start()
+
+
+async def stop_execution_services() -> None:
+    await _runtime_registry.stop()
+    await _orchestration.shutdown()
+
+
 async def shutdown_background_services() -> None:
     for task in _test_run_workers:
         task.cancel()
@@ -508,6 +527,10 @@ def _portable_project_dict(project: Dict[str, Any]) -> Dict[str, Any]:
             "top_p": 0.9,
             "top_k": 40,
         },
+        "engine_mode": project.get("engine_mode") or "classic",
+        "agents": project.get("agents") or [],
+        # mcp_servers are deliberately not exported: they hold host-specific
+        # commands, paths and environment values.
     }
 
 
@@ -615,6 +638,7 @@ async def export_project_bundle(project_api_id: str) -> Dict[str, Any]:
                 "http_config": n.get("http_config"),
                 "is_root": bool(n.get("is_root", False)),
                 "dependencies": n.get("dependencies") or [],
+                "requires_approval": bool(n.get("requires_approval", False)),
             }
         )
     return {
@@ -653,6 +677,8 @@ async def import_project_entry(
         description=project_payload["description"],
         llm_prompt=project_payload["llm_prompt"],
         llm_config=project_payload.get("llm_config") or LLMConfig(),
+        engine_mode=project_payload.get("engine_mode") or "classic",
+        agents=project_payload.get("agents") or [],
     )
     created = await create_project(project)
 
@@ -679,6 +705,7 @@ async def import_project_entry(
                     http_config=node.http_config,
                     is_root=node.is_root,
                     dependencies=node.dependencies,
+                    requires_approval=node.requires_approval,
                 )
             )
             nodes_created += 1
@@ -765,6 +792,11 @@ async def update_project(
                 "description": project.description,
                 "llm_prompt": project.llm_prompt,
                 "llm_config": project.llm_config.model_dump(by_alias=True),
+                "engine_mode": project.engine_mode,
+                "agents": [agent.model_dump() for agent in project.agents],
+                "mcp_servers": [
+                    server.model_dump() for server in project.mcp_servers
+                ],
                 "updated_at": utc_now(),
             }
         },
@@ -874,6 +906,7 @@ async def update_node(node_id: str, node: NodeCreate) -> NodeResponse:
                 "http_config": http_config,
                 "is_root": node.is_root,
                 "dependencies": node.dependencies,
+                "requires_approval": node.requires_approval,
                 "updated_at": utc_now(),
             }
         },
@@ -1678,6 +1711,12 @@ async def generate_llm_response(
 
 async def build_chat_response(chat_request: ChatRequest) -> ChatResponse:
     project = await get_project_document(chat_request.project_api_id)
+    if project.get("engine_mode") == "graph":
+        # Opt-in LangGraph workflow. Imported lazily so classic projects never
+        # load the agent stack.
+        from app.agent.service import run_graph_chat
+
+        return await run_graph_chat(chat_request, project)
     nodes = await get_nodes_by_project_document(chat_request.project_api_id)
     conversation: Optional[Dict[str, Any]] = None
     recovery_used = False

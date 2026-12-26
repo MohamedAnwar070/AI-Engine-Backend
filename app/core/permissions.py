@@ -42,6 +42,9 @@ PERMISSIONS: FrozenSet[str] = frozenset(
         "monitoring:read",
         "alerts:receive",
         "stats:read",
+        "agent:read",
+        "agent:approve",
+        "mcp:use",
     }
 )
 

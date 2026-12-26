@@ -40,6 +40,52 @@ class LLMConfig(StrictModel):
     model_override: Optional[str] = Field(default=None, max_length=300)
 
 
+EngineMode = Literal["classic", "graph"]
+
+
+class AgentDefinition(StrictModel):
+    """A specialised agent inside a graph-mode project (supervisor pattern)."""
+
+    name: str = Field(min_length=1, max_length=60, pattern=r"^[a-zA-Z0-9_]+$")
+    description: str = Field(min_length=1, max_length=1000)
+    system_prompt: str = Field(default="", max_length=20000)
+    # Names of the project's nodes this agent may call. Empty = no tools.
+    node_names: List[str] = Field(default_factory=list)
+
+
+class McpServerConfig(StrictModel):
+    """An external MCP server whose tools a graph-mode project may call."""
+
+    name: str = Field(min_length=1, max_length=60, pattern=r"^[a-zA-Z0-9_]+$")
+    transport: Literal["stdio", "streamable_http"] = "stdio"
+    command: Optional[str] = Field(default=None, max_length=500)
+    args: List[str] = Field(default_factory=list)
+    env: Dict[str, str] = Field(default_factory=dict)
+    cwd: Optional[str] = Field(default=None, max_length=1000)
+    url: Optional[str] = Field(default=None, max_length=2000)
+    headers: Dict[str, str] = Field(default_factory=dict)
+    # Pause for a human decision before any tool of this server runs.
+    requires_approval: bool = False
+    # Optional: only these agents receive the server's tools. Empty = all.
+    agent_names: List[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_transport_payload(self) -> "McpServerConfig":
+        if self.transport == "stdio" and not (self.command or "").strip():
+            raise ValueError("command is required when transport is 'stdio'")
+        if self.transport == "streamable_http":
+            url = (self.url or "").strip().lower()
+            if not (url.startswith("http://") or url.startswith("https://")):
+                raise ValueError("url must be http(s) when transport is 'streamable_http'")
+        return self
+
+
+def _validate_unique_names(items: List[Any], label: str) -> None:
+    names = [item.name for item in items]
+    if len(names) != len(set(names)):
+        raise ValueError(f"{label} names must be unique")
+
+
 class ProjectCreate(StrictModel):
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=5000)
@@ -47,6 +93,17 @@ class ProjectCreate(StrictModel):
     llm_config: LLMConfig = Field(default_factory=LLMConfig)
     template_id: Optional[str] = None
     template_variables: Dict[str, Any] = Field(default_factory=dict)
+    # "classic" = single tool call per turn (original pipeline).
+    # "graph"   = LangGraph workflow (multi-step loop, approval, checkpoints).
+    engine_mode: EngineMode = "classic"
+    agents: List[AgentDefinition] = Field(default_factory=list, max_length=12)
+    mcp_servers: List[McpServerConfig] = Field(default_factory=list, max_length=12)
+
+    @model_validator(mode="after")
+    def validate_engine_config(self) -> "ProjectCreate":
+        _validate_unique_names(self.agents, "agent")
+        _validate_unique_names(self.mcp_servers, "mcp server")
+        return self
 
     @field_validator("name", "description", "llm_prompt")
     @classmethod
@@ -64,6 +121,9 @@ class ProjectResponse(StrictModel):
     description: str
     llm_prompt: str
     llm_config: LLMConfig
+    engine_mode: EngineMode = "classic"
+    agents: List[AgentDefinition] = Field(default_factory=list)
+    mcp_servers: List[McpServerConfig] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -93,6 +153,8 @@ class NodeCreate(StrictModel):
     http_config: Optional[HttpToolConfig] = None
     is_root: bool = False
     dependencies: List[str] = Field(default_factory=list)
+    # Graph mode only: pause for a human decision before this tool runs.
+    requires_approval: bool = False
 
     @field_validator("project_api_id", "name", "description")
     @classmethod
@@ -129,6 +191,7 @@ class NodeResponse(StrictModel):
     http_config: Optional[HttpToolConfig] = None
     is_root: bool
     dependencies: List[str] = Field(default_factory=list)
+    requires_approval: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -155,6 +218,7 @@ class ProjectBundleNode(StrictModel):
     http_config: Optional[HttpToolConfig] = None
     is_root: bool = False
     dependencies: List[str] = Field(default_factory=list)
+    requires_approval: bool = False
 
     @model_validator(mode="after")
     def validate_runtime_payload(self) -> "ProjectBundleNode":
@@ -457,6 +521,44 @@ class ChatResponse(StrictModel):
     debug_info: Optional[str] = None
     conversation_reset: bool = False
     preserved_context: Optional[Dict[str, Any]] = None
+    # Graph mode: "awaiting_approval" means the run is paused at a checkpoint
+    # and must be resumed through POST /api/agent/runs/{id}/resume.
+    status: Literal["completed", "awaiting_approval"] = "completed"
+    pending_approval: Optional[Dict[str, Any]] = None
+    agent_trace: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class AgentResumeRequest(StrictModel):
+    approved: bool
+    reason: Optional[str] = Field(default=None, max_length=1000)
+
+
+class AgentRunStateResponse(StrictModel):
+    conversation_id: str
+    project_api_id: Optional[str] = None
+    status: Literal["idle", "awaiting_approval", "running", "unknown"]
+    next_nodes: List[str] = Field(default_factory=list)
+    pending_approval: Optional[Dict[str, Any]] = None
+    steps: int = 0
+    message_count: int = 0
+    checkpoint_id: Optional[str] = None
+    created_at: Optional[str] = None
+
+
+class AgentCheckpointSummary(StrictModel):
+    checkpoint_id: Optional[str] = None
+    step: Optional[int] = None
+    source: Optional[str] = None
+    next_nodes: List[str] = Field(default_factory=list)
+    message_count: int = 0
+    created_at: Optional[str] = None
+
+
+class McpToolInfo(StrictModel):
+    server: str
+    name: str
+    description: str = ""
+    input_schema: Dict[str, Any] = Field(default_factory=dict)
 
 
 class ProjectTestRequest(StrictModel):
