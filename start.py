@@ -84,7 +84,7 @@ def check_env_file():
         # Create default .env (litellm gateway; providers configured via API/DB)
         env_content = """# Perfect Engine Configuration
 MONGODB_URL=mongodb://localhost:27017
-DATABASE_NAME=arffy_AIbot_engine
+DATABASE_NAME=perfect_engine
 
 # LiteLLM cloud gateway (providers managed via /api/llm-providers, no redeploy).
 LLM_PROVIDER=litellm

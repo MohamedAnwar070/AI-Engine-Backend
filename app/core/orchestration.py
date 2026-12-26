@@ -106,9 +106,9 @@ class InMemoryOrchestrationBackend:
 
 
 class RedisOrchestrationBackend:
-    CACHE_KEY_PREFIX = "arffy:execution-cache:"
-    TEST_QUEUE_KEY = "arffy:test-runs:queue"
-    TEST_LOCK_PREFIX = "arffy:test-runs:lock:"
+    CACHE_KEY_PREFIX = "perfect_engine:execution-cache:"
+    TEST_QUEUE_KEY = "perfect_engine:test-runs:queue"
+    TEST_LOCK_PREFIX = "perfect_engine:test-runs:lock:"
 
     def __init__(self, redis_url: str) -> None:
         from redis.asyncio import Redis

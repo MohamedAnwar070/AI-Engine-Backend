@@ -5,10 +5,10 @@ from starlette.responses import Response
 
 
 REQUEST_COUNT = Counter(
-    "arffy_http_requests_total", "Total HTTP requests", ["method", "path", "status"]
+    "perfect_engine_http_requests_total", "Total HTTP requests", ["method", "path", "status"]
 )
 REQUEST_LATENCY = Histogram(
-    "arffy_http_request_duration_ms",
+    "perfect_engine_http_request_duration_ms",
     "HTTP request latency in milliseconds",
     ["method", "path"],
 )

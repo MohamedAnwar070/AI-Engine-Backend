@@ -40,7 +40,7 @@ class JsonFormatter(logging.Formatter):
 
 def configure_logging() -> None:
     root_logger = logging.getLogger()
-    if getattr(root_logger, "_arffy_configured", False):
+    if getattr(root_logger, "_perfect_engine_configured", False):
         return
 
     handler = logging.StreamHandler(sys.stdout)
@@ -49,7 +49,7 @@ def configure_logging() -> None:
     root_logger.handlers.clear()
     root_logger.addHandler(handler)
     root_logger.setLevel(logging.INFO)
-    root_logger._arffy_configured = True  # type: ignore[attr-defined]
+    root_logger._perfect_engine_configured = True  # type: ignore[attr-defined]
 
 
 def get_logger(name: str) -> logging.Logger:
