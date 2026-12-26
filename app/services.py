@@ -19,6 +19,7 @@ from app.database import (
     conversations_collection,
     ensure_indexes,
     governance_audits_collection,
+    llm_providers_collection,
     node_executions_collection,
     node_versions_collection,
     nodes_collection,
@@ -449,6 +450,25 @@ def get_llm_provider():
 
 
 async def create_project(project: ProjectCreate) -> ProjectResponse:
+    # Single source of truth: when a project is pinned to a provider,
+    # llm_config.model_name must mirror that provider's model so list /
+    # detail badges (which render model_name) reflect the actual runtime.
+    if project.llm_config.provider_id:
+        provider_doc = await llm_providers_collection.find_one(
+            {"provider_id": project.llm_config.provider_id}
+        )
+        if not provider_doc:
+            raise NotFoundError(
+                f"LLM provider {project.llm_config.provider_id} not found",
+                code="llm_provider_not_found",
+            )
+        provider_model = str(provider_doc.get("model") or "").strip()
+        if provider_model:
+            project.llm_config.model_name = provider_model
+        # model_override would diverge from the pinned provider; clear it
+        # unless the caller explicitly set it for this write.
+        if not project.llm_config.model_override:
+            project.llm_config.model_override = None
     document = project_to_document(project)
     result = await projects_collection.insert_one(document)
     document["_id"] = result.inserted_id
@@ -721,6 +741,22 @@ async def list_projects() -> List[ProjectResponse]:
 async def update_project(
     project_api_id: str, project: ProjectCreate
 ) -> ProjectResponse:
+    # Keep model_name in sync with the pinned provider so every read
+    # (list badge, detail LLM MODEL card) shows the effective runtime model.
+    if project.llm_config.provider_id:
+        provider_doc = await llm_providers_collection.find_one(
+            {"provider_id": project.llm_config.provider_id}
+        )
+        if not provider_doc:
+            raise NotFoundError(
+                f"LLM provider {project.llm_config.provider_id} not found",
+                code="llm_provider_not_found",
+            )
+        provider_model = str(provider_doc.get("model") or "").strip()
+        if provider_model:
+            project.llm_config.model_name = provider_model
+        if not project.llm_config.model_override:
+            project.llm_config.model_override = None
     result = await projects_collection.update_one(
         {"project_api_id": project_api_id},
         {

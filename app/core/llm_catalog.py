@@ -30,7 +30,7 @@ CATALOG: List[CatalogEntry] = [
         "key": "gemini-flash-free",
         "label": "Gemini Flash (free tier)",
         "provider": "gemini",
-        "model": "gemini/gemini-2.0-flash",
+        "model": "gemini/gemini-3.5-flash-lite",
         "api_key_env": "GEMINI_API_KEY",
         "base_url": "",
         "tier": "free",

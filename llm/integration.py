@@ -206,7 +206,7 @@ def _env_litellm_config() -> dict:
     from app.config import Config
 
     candidates = [
-        ("gemini", os.getenv("GEMINI_API_KEY", ""), "gemini/gemini-2.0-flash", ""),
+        ("gemini", os.getenv("GEMINI_API_KEY", ""), "gemini/gemini-3.5-flash-lite", ""),
         ("groq", os.getenv("GROQ_API_KEY", ""), "groq/llama-3.3-70b-versatile", ""),
         (
             "openrouter",

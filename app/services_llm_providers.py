@@ -157,7 +157,7 @@ def _validate_model_for_provider(provider: str, model: str, base_url: str = "") 
     if provider in {"gemini", "groq", "openrouter", "github"} and "/" not in model:
         raise ValueError(
             f"model for provider '{provider}' must be a LiteLLM id "
-            f"(e.g. gemini/gemini-2.0-flash, groq/llama-3.3-70b-versatile, "
+            f"(e.g. gemini/gemini-3.5-flash-lite, groq/llama-3.3-70b-versatile, "
             f"openrouter/<slug>:free, github/gpt-4o-mini). Got: {model!r}"
         )
     if provider == "custom":
@@ -233,6 +233,21 @@ async def update_llm_provider(provider_id: str, payload: LLMProviderUpdate) -> L
         await llm_providers_collection.update_one(
             {"provider_id": provider_id}, {"$set": update}
         )
+        # Propagate model renames to pinned projects so their LLM MODEL
+        # badges stay in sync without requiring a manual project re-save.
+        if "model" in update:
+            new_model = str(update["model"] or "").strip()
+            if new_model:
+                await projects_collection.update_many(
+                    {"llm_config.provider_id": provider_id},
+                    {
+                        "$set": {
+                            "llm_config.model_name": new_model,
+                            "llm_config.model_override": None,
+                            "updated_at": utc_now(),
+                        }
+                    },
+                )
     if data.get("is_default") is True:
         await llm_providers_collection.update_many(
             {"is_default": True}, {"$set": {"is_default": False}}
@@ -283,6 +298,29 @@ async def record_llm_usage(provider_id: str, *, ok: bool) -> None:
         pass
 
 
+def describe_provider_error(exc: Exception, api_key: str = "") -> str:
+    """The provider's own message when it sent one, instead of "Error code: 404".
+
+    Google wraps its error object in a list, which the OpenAI SDK cannot read.
+    The key is removed in case a provider echoes it.
+    """
+    text = str(exc)
+    try:
+        body = exc.response.json()  # type: ignore[attr-defined]
+        if isinstance(body, list) and body:
+            body = body[0]
+        error = body.get("error") if isinstance(body, dict) else None
+        message = error.get("message") if isinstance(error, dict) else error
+        if isinstance(message, str) and message.strip():
+            status = getattr(exc.response, "status_code", None)  # type: ignore[attr-defined]
+            text = f"{message.strip()} (HTTP {status})" if status else message.strip()
+    except Exception:
+        pass
+    if api_key:
+        text = text.replace(api_key, "[key]")
+    return text[:2000]
+
+
 async def test_llm_provider(
     provider_id: str, *, prompt: str = "Reply with: ok", timeout_seconds: Optional[float] = None
 ) -> LLMProviderTestResponse:
@@ -328,7 +366,7 @@ async def test_llm_provider(
                 "$set": {
                     "last_tested_at": utc_now(),
                     "last_test_status": "error",
-                    "last_test_error": str(exc)[:2000],
+                    "last_test_error": describe_provider_error(exc, config["api_key"]),
                     "last_latency_ms": latency_ms,
                 }
             },
@@ -338,7 +376,7 @@ async def test_llm_provider(
             ok=False,
             latency_ms=latency_ms,
             model=config["model"],
-            error=str(exc)[:2000],
+            error=describe_provider_error(exc, config["api_key"]),
             tested_at=utc_now(),
         )
 
@@ -384,7 +422,7 @@ async def test_unsaved_llm_config(payload: LLMProviderCreate, *, prompt: str = "
             ok=False,
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
             model=payload.model,
-            error=str(exc)[:2000],
+            error=describe_provider_error(exc, config["api_key"]),
             tested_at=utc_now(),
         )
 
@@ -420,6 +458,11 @@ async def bind_project_to_provider(
         )
     llm_config = dict(project.get("llm_config") or {})
     llm_config["provider_id"] = provider_id
+    # Sync the display/runtime model so list + detail badges update immediately.
+    provider_model = str(doc.get("model") or "").strip()
+    if provider_model:
+        llm_config["model_name"] = provider_model
+    llm_config["model_override"] = None
     await projects_collection.update_one(
         {"project_api_id": project_api_id},
         {"$set": {"llm_config": llm_config, "updated_at": utc_now()}},
@@ -442,6 +485,16 @@ async def unbind_project_from_provider(
     if (llm_config.get("provider_id") or "") != provider_id:
         return ProjectResponse.model_validate(serialize_document(project))
     llm_config["provider_id"] = None
+    # Point the display model at the current global default so the badge
+    # does not keep showing the old pinned model after release.
+    try:
+        default_doc = await get_default_llm_provider_doc()
+        default_model = str((default_doc or {}).get("model") or "").strip()
+        if default_model:
+            llm_config["model_name"] = default_model
+    except Exception:
+        pass
+    llm_config["model_override"] = None
     await projects_collection.update_one(
         {"project_api_id": project_api_id},
         {"$set": {"llm_config": llm_config, "updated_at": utc_now()}},
@@ -474,7 +527,7 @@ async def ensure_default_llm_providers() -> None:
     if count:
         return
     presets = [
-        ("Gemini Flash (env)", "gemini", "gemini/gemini-2.0-flash", "GEMINI_API_KEY", "", 10),
+        ("Gemini Flash (env)", "gemini", "gemini/gemini-3.5-flash-lite", "GEMINI_API_KEY", "", 10),
         ("Groq Llama (env)", "groq", "groq/llama-3.3-70b-versatile", "GROQ_API_KEY", "", 20),
         (
             "OpenRouter Free (env)",
