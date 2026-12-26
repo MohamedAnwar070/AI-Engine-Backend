@@ -136,3 +136,45 @@ docker run -p 8000:8000 --env-file .env perfect-engine-backend
 
 - `services.py` is large (about 2,800 lines) and is the next candidate for splitting by responsibility.
 - Historical build reports and the previous README are archived outside the repository.
+
+## Graph mode (LangGraph, MCP, approvals)
+
+A project has an `engine_mode`:
+
+- `classic` (default): one tool call per message, the original pipeline.
+- `graph`: chat runs through a LangGraph workflow in `app/agent/`.
+
+Graph mode adds:
+
+| Capability | Where |
+|---|---|
+| Multi-step tool loop with a step limit (`AGENT_MAX_STEPS`, default 6) | `app/agent/graph.py` |
+| Supervisor routing to specialist agents (project field `agents`) | `app/agent/supervisor.py` |
+| Human approval before nodes flagged `requires_approval` | `approval_gate` in `app/agent/graph.py` |
+| Checkpoints in MongoDB (`agent_checkpoints`), thread = conversation id | `app/agent/checkpoint.py` |
+| Resume, recover, state and history endpoints under `/api/agent/runs/{conversation_id}` | `app/api/routes/agent.py` |
+| MCP client: project field `mcp_servers` | `app/agent/mcp_client.py` |
+| MCP server exposing a project's nodes | `app/mcp_server/` |
+
+Graph mode needs a provider that speaks the OpenAI Chat Completions format with bearer auth. Other provider formats are rejected with `graph_mode_no_provider` rather than silently replaced.
+
+Run the engine as an MCP server:
+
+```bash
+# stdio, one project
+python -m app.mcp_server --project <project_api_id>
+# streamable HTTP, any project: POST /mcp/ with
+#   Authorization: Bearer <token>   and   X-Project-Id: <project_api_id>
+```
+
+A stdio entry in `mcp_servers` starts its command on the engine host, so only trusted administrators should be able to edit projects.
+
+Tests and evidence:
+
+```bash
+python -m pytest -q --ignore=tests/simple_test.py      # everything
+python -m pytest -q -m integration                      # graph mode; needs local MongoDB
+python scripts/verify_frameworks.py                     # versions and graph diagrams, offline
+python scripts/live_smoke.py                            # real run against your LLM provider
+python scripts/live_smoke.py --claude-code              # same, with Claude via your Claude Code login
+```
