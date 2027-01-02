@@ -42,6 +42,9 @@ class LLMConfig(StrictModel):
 
 EngineMode = Literal["classic", "graph"]
 
+# Shown in place of a stored secret. Sending it back keeps the stored value.
+SECRET_MASK = "********"
+
 
 class AgentDefinition(StrictModel):
     """A specialised agent inside a graph-mode project (supervisor pattern)."""
@@ -127,17 +130,39 @@ class ProjectResponse(StrictModel):
     created_at: datetime
     updated_at: datetime
 
+    @field_validator("mcp_servers")
+    @classmethod
+    def hide_mcp_secrets(cls, servers: List[McpServerConfig]) -> List[McpServerConfig]:
+        return [
+            server.model_copy(
+                update={
+                    "headers": {key: SECRET_MASK for key in server.headers},
+                    "env": {key: SECRET_MASK for key in server.env},
+                }
+            )
+            for server in servers
+        ]
+
 
 class NodeSchema(StrictModel):
     inputs: Dict[str, str] = Field(default_factory=dict)
     outputs: Dict[str, str] = Field(default_factory=dict)
+    # What each input means, shown to the model. Inputs without one are fine.
+    descriptions: Dict[str, str] = Field(default_factory=dict)
+    # Inputs the model may leave out. Every other input is required.
+    optional: List[str] = Field(default_factory=list)
 
 
 class HttpToolConfig(StrictModel):
     method: Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] = "POST"
     url: str = Field(min_length=1, max_length=2000)
     headers: Dict[str, str] = Field(default_factory=dict)
+    # Query string values, for any method. Templates work as in the URL.
+    query_template: Dict[str, Any] = Field(default_factory=dict)
     body_template: Optional[Any] = None
+    # "json" keeps numbers, booleans and lists as they are when a value is
+    # exactly one placeholder; "text" (the original behaviour) sends strings.
+    body_mode: Literal["text", "json"] = "text"
 
 
 class NodeCreate(StrictModel):
@@ -321,9 +346,12 @@ class NodeVersionResponse(StrictModel):
     name: str
     description: str
     node_schema: NodeSchema
+    runtime: Literal["javascript", "python", "http"] = "javascript"
     tool_code: str
+    http_config: Optional[HttpToolConfig] = None
     is_root: bool
     dependencies: List[str] = Field(default_factory=list)
+    requires_approval: bool = False
     created_at: datetime
     source: Literal["create", "update", "import", "manual"]
 
@@ -491,6 +519,7 @@ class ChatRequest(StrictModel):
 
 
 class ConversationMessage(StrictModel):
+    sources: List[Dict[str, Any]] = Field(default_factory=list)
     role: Literal["user", "assistant", "system"]
     content: str
     timestamp: datetime
@@ -509,6 +538,10 @@ class ConversationResponse(StrictModel):
     is_test: bool = False
     reset_from: Optional[str] = None
     preserved_context: Optional[Dict[str, Any]] = None
+    # Set for chats started through a share link.
+    link_id: Optional[str] = None
+    visitor_id: Optional[str] = None
+    pending_approval: Optional[Dict[str, Any]] = None
     messages: List[ConversationMessage] = Field(default_factory=list)
 
 
@@ -525,11 +558,16 @@ class ChatResponse(StrictModel):
     # and must be resumed through POST /api/agent/runs/{id}/resume.
     status: Literal["completed", "awaiting_approval"] = "completed"
     pending_approval: Optional[Dict[str, Any]] = None
+    # Documents the answer cites: filename and page.
+    sources: List[Dict[str, Any]] = Field(default_factory=list)
     agent_trace: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class AgentResumeRequest(StrictModel):
     approved: bool
+    # The approval the person was looking at. If another one is waiting by
+    # now, the decision is refused instead of being applied to it.
+    approval_id: Optional[str] = Field(default=None, max_length=100)
     reason: Optional[str] = Field(default=None, max_length=1000)
 
 
@@ -808,6 +846,8 @@ class LLMProviderBase(StrictModel):
 
 class LLMProviderCreate(LLMProviderBase):
     api_key: str = Field(default="", max_length=5000)
+    # Reuse the stored key of another model from the same provider and address.
+    copy_key_from: Optional[str] = Field(default=None, max_length=100)
 
     @field_validator("api_key")
     @classmethod

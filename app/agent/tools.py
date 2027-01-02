@@ -30,11 +30,17 @@ TOOL_SOURCE = "source"
 
 def build_args_schema(node: Dict[str, Any]) -> Type[BaseModel]:
     """Pydantic model for a node's inputs, used as the tool's JSON schema."""
-    inputs = ((node.get("node_schema") or {}).get("inputs")) or {}
+    schema = node.get("node_schema") or {}
+    descriptions = schema.get("descriptions") or {}
+    optional = set(schema.get("optional") or [])
     fields: Dict[str, Any] = {}
-    for name, declared in inputs.items():
+    for name, declared in (schema.get("inputs") or {}).items():
         python_type = _TYPE_MAP.get(str(declared).lower(), str)
-        fields[name] = (python_type, Field(..., description=f"{name} ({declared})"))
+        description = descriptions.get(name) or f"{name} ({declared})"
+        if name in optional:
+            fields[name] = (Optional[python_type], Field(default=None, description=description))
+        else:
+            fields[name] = (python_type, Field(..., description=description))
     return create_model(f"{node['name']}Args", **fields)
 
 
