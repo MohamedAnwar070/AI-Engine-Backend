@@ -6,7 +6,8 @@ module is imported, so no test can touch a real engine database.
 
 import os
 
-os.environ["DATABASE_NAME"] = "perfect_engine_pytest"
+# TEST_DB_SUFFIX lets several runs go side by side without sharing data.
+os.environ["DATABASE_NAME"] = "perfect_engine_pytest" + os.environ.get("TEST_DB_SUFFIX", "")
 os.environ.setdefault("MONGODB_URL", "mongodb://localhost:27017")
 # LangSmith tracing is never wanted in tests.
 os.environ["LANGSMITH_TRACING"] = "false"

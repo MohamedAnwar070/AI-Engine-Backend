@@ -171,6 +171,16 @@ async def create_llm_provider(payload: LLMProviderCreate) -> LLMProviderResponse
     _validate_model_for_provider(payload.provider, payload.model, payload.base_url)
     now = utc_now()
     existing_default = await llm_providers_collection.find_one({"is_default": True})
+    api_key_encrypted = encrypt_secret(payload.api_key)
+    if not payload.api_key and payload.copy_key_from:
+        source = await get_llm_provider_doc(payload.copy_key_from)
+        # Same vendor and address only: a key must not be sent anywhere new.
+        if (source.get("provider"), (source.get("base_url") or "").rstrip("/")) != (
+            payload.provider,
+            (payload.base_url or "").rstrip("/"),
+        ):
+            raise ValueError("The API key can only be reused for the same provider and address")
+        api_key_encrypted = source.get("api_key_encrypted") or ""
     doc: Dict[str, Any] = {
         "provider_id": f"llmprov_{ObjectId()}",
         "name": payload.name,
@@ -178,7 +188,7 @@ async def create_llm_provider(payload: LLMProviderCreate) -> LLMProviderResponse
         "model": payload.model,
         "base_url": payload.base_url,
         "api_key_env": payload.api_key_env,
-        "api_key_encrypted": encrypt_secret(payload.api_key),
+        "api_key_encrypted": api_key_encrypted,
         "extra_params": payload.extra_params,
         "auth_type": payload.auth_type,
         "auth_header": payload.auth_header,

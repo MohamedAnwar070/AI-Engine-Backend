@@ -127,6 +127,9 @@ def build_auth_headers(
     return {"Authorization": f"Bearer {api_key}"}
 
 
+_JSON_TYPES = {"string", "number", "integer", "boolean", "array", "object"}
+
+
 def nodes_to_openai_tools(nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     tools: List[Dict[str, Any]] = []
     for node in nodes or []:
@@ -137,12 +140,20 @@ def nodes_to_openai_tools(nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         inputs = schema.get("inputs") or {}
         properties: Dict[str, Any] = {}
         required: List[str] = []
+        descriptions = schema.get("descriptions") or {}
+        optional = set(schema.get("optional") or [])
         for input_name, input_type in inputs.items():
+            json_type = str(input_type).lower()
+            if json_type not in _JSON_TYPES:
+                json_type = "string"
             properties[input_name] = {
-                "type": "string" if input_type == "string" else "number",
-                "description": f"{input_name} parameter",
+                "type": json_type,
+                "description": descriptions.get(input_name) or f"{input_name} parameter",
             }
-            required.append(input_name)
+            if json_type == "array":
+                properties[input_name]["items"] = {}
+            if input_name not in optional:
+                required.append(input_name)
         tools.append(
             {
                 "type": "function",
