@@ -1,8 +1,8 @@
 # Perfect Engine — Backend
 
-The Perfect Engine is an orchestration layer. It stores **project configuration only**: LLM prompts, LLM settings, and node definitions. It executes nodes in JavaScript, Python, or HTTP runtimes and routes chat turns through them.
+The Perfect Engine is an orchestration layer. It stores project configuration: LLM prompts, LLM settings, and node definitions. It executes nodes in JavaScript, Python, or HTTP runtimes and routes chat turns through them.
 
-Business data never lives here. A project that needs data (doctors, tokens, orders) calls its own business API through an `http` node and reads connection values from server environment variables.
+It stores no business records, except documents uploaded for search and the chats themselves. A project that needs data (doctors, tokens, orders) calls its own business API through an `http` node and reads connection values from server environment variables.
 
 ## Layout
 
@@ -17,6 +17,10 @@ AI-ENGINE-BACKEND/
 │   ├── database.py          # MongoDB access
 │   ├── auth.py / core/security.py
 │   ├── api/routes/          # HTTP routes
+│   ├── agent/               # LangGraph workflow, approvals, MCP client
+│   ├── share/               # Public chat links and their visitors
+│   ├── documents/           # Document upload and search
+│   ├── integrations/        # OpenAPI import
 │   ├── core/                # LLM catalog, tool router, secrets, rate limit, metrics
 │   └── runtime/             # JavaScript pool, Python worker, HTTP executor
 ├── llm/                     # LiteLLM provider adapter
@@ -83,6 +87,7 @@ In production, `app/config.py` refuses to boot unless `AUTH_ENABLED`, `JWT_SECRE
 An `http` node calls an external business API. Its URL, headers, and body can reference:
 
 - `{{env:VAR}}`: resolved from the engine's server environment. Use this for base URLs and API keys. A missing variable fails the call closed.
+- `{{user.id}}`, `{{user.email}}`, `{{user.name}}`, `{{user.token}}`: the signed-in visitor of a share link, filled in by the engine.
 - `{{input_name}}`: filled from the node's inputs. Path segments are URL-encoded. Body or query fields whose value is not supplied are omitted.
 
 Example node configuration:
@@ -92,7 +97,7 @@ Example node configuration:
   "method": "GET",
   "url": "{{env:HOSPITAL_API_BASE_URL}}/doctors/{{doctor_id}}/schedule",
   "headers": { "X-API-Key": "{{env:HOSPITAL_API_KEY}}" },
-  "body_template": { "date": "{{date}}" }
+  "query_template": { "date": "{{date}}" }
 }
 ```
 
@@ -136,6 +141,37 @@ docker run -p 8000:8000 --env-file .env perfect-engine-backend
 
 - `services.py` is large (about 2,800 lines) and is the next candidate for splitting by responsibility.
 - Historical build reports and the previous README are archived outside the repository.
+
+## Share links, signed-in users and documents
+
+A graph-mode project can be given to people outside the admin app. All of this has screens in the frontend; the code is below.
+
+| Capability | Where |
+|---|---|
+| Public chat links (`/c/<slug>` in the frontend), limits, end date, on/off | `app/share/`, `app/api/routes/share.py` |
+| Signed-in users: a token made by the customer's own backend | `app/share/visitors.py` |
+| Document search (PDF, DOCX, TXT, MD, CSV): meaning plus keywords, with page sources | `app/documents/` |
+| Tools created from an OpenAPI or Swagger file | `app/integrations/openapi_import.py` |
+| Everything waiting for a human decision: `GET /api/approvals` | `app/agent/service.py` |
+
+How a signed link works:
+
+1. Create a link for signed-in users. Keep the signing secret on the customer's server.
+2. That server signs a short HS256 token for its logged-in user: `sub` (user id) and `exp` (at most 24 hours) are required; `name`, `email` and `api_token` are optional.
+3. It opens `<link address>#token=<user token>`.
+4. Tools may use `{{user.id}}`, `{{user.email}}`, `{{user.name}}` and `{{user.token}}`. The engine fills these in. The model never sees them as inputs and cannot change them.
+
+Prefer `Authorization: Bearer {{user.token}}`, so the customer's API checks every call itself. With `{{user.id}}` and one shared key, that API has to trust the engine.
+
+Limits to know:
+
+- Scanned PDFs without text are not read (no OCR).
+- Meaning search needs a Gemini or OpenAI provider in the project. Other projects use keyword search.
+- Behind a reverse proxy, start uvicorn with `--proxy-headers` and `--forwarded-allow-ips <proxy address>`. Otherwise all visitors look like one address and share the limit of 60 new chats an hour.
+- Importing an OpenAPI file from an address makes the server load that address, which can be an internal one. Give the `nodes:write` permission only to people you trust.
+- Deleting a link deletes its visitors' files and stored identities. Their conversations stay.
+- Uploaded documents and visitor chats are stored in the engine's MongoDB. Deleting a project deletes them.
+- Tool code in JavaScript or Python sees only environment variables that start with `TOOL_ENV_`. HTTP tools can use `{{env:NAME}}`, except for the engine's own secrets.
 
 ## Graph mode (LangGraph, MCP, approvals)
 
