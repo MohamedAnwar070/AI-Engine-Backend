@@ -6,23 +6,21 @@ import asyncio
 
 import pytest
 
-from app.runtime.http_executor import (
-    _render_env_placeholders,
-    execute_http_tool,
-)
+from app.runtime.http_executor import _Renderer, execute_http_tool
 
 
 def test_env_placeholders_resolve_nested(monkeypatch):
     monkeypatch.setenv("HOSPITAL_API_BASE_URL", "http://localhost:8001")
     monkeypatch.setenv("HOSPITAL_API_KEY", "secret-123")
-    rendered, missing = _render_env_placeholders({
+    renderer = _Renderer({}, None)
+    rendered = renderer.data({
         "url": "{{env:HOSPITAL_API_BASE_URL}}/doctors",
         "headers": {"X-API-Key": "{{env:HOSPITAL_API_KEY}}"},
         "body": [{"slot": "{{env:MISSING_ENV_VAR}}"}],
-    })
+    }, keep_types=False)
     assert rendered["url"] == "http://localhost:8001/doctors"
     assert rendered["headers"] == {"X-API-Key": "secret-123"}
-    assert missing == ["MISSING_ENV_VAR"]
+    assert renderer.missing_env == ["MISSING_ENV_VAR"]
 
 
 def test_missing_env_fails_closed(monkeypatch):

@@ -60,6 +60,8 @@ class RuntimeRegistry:
         input_data: Optional[Dict[str, Any]] = None,
         http_config: Optional[Dict[str, Any]] = None,
         timeout_ms: Optional[int] = None,
+        user: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         runtime = (runtime or "javascript").lower().strip()
         input_data = input_data or {}
@@ -76,6 +78,8 @@ class RuntimeRegistry:
                 http_config or {},
                 input_data,
                 timeout_ms=timeout_ms,
+                user=user,
+                idempotency_key=idempotency_key,
             )
 
         if runtime == "javascript":

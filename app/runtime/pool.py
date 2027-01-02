@@ -16,6 +16,26 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 
+# What Node.js and Python need to start on Windows, macOS and Linux.
+_WORKER_ENV = {
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+    "HOME", "USERPROFILE", "LANG", "LC_ALL", "TZ", "NODE_ENV", "SSL_CERT_FILE",
+}
+
+
+def worker_environment() -> Dict[str, str]:
+    """Environment for tool code: system basics and TOOL_ENV_* only.
+
+    Tool code must not be able to read the engine's database address, token
+    secret or provider keys.
+    """
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in _WORKER_ENV or key.startswith("TOOL_ENV_")
+    }
+
+
 class ProcessRuntimeWorker:
     """Language-agnostic stdin/stdout JSON-line worker process."""
 
@@ -48,6 +68,7 @@ class ProcessRuntimeWorker:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=worker_environment(),
             )
             self._stdout_task = asyncio.create_task(self._read_stdout())
             self._stderr_task = asyncio.create_task(self._read_stderr())
