@@ -8,13 +8,15 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from bson import ObjectId
+from pymongo.errors import DuplicateKeyError
 
 from app.config import Config
 from app.auth import write_governance_audit
-from app.core.errors import InternalServerError, NotFoundError
+from app.core.errors import BadRequestError, InternalServerError, NotFoundError
 from app.core.logging import get_logger
 from app.core.orchestration import build_orchestration_backend
 from app.database import (
+    db,
     client,
     conversations_collection,
     ensure_indexes,
@@ -30,7 +32,9 @@ from app.database import (
     tool_audits_collection,
 )
 from app.runtime import build_default_runtime_registry
+from app.runtime.http_executor import is_read_only
 from app.schemas import (
+    SECRET_MASK,
     ChatRequest,
     ChatResponse,
     ControlPlaneOverviewResponse,
@@ -221,6 +225,7 @@ async def _create_node_version(document: Dict[str, Any], *, source: str) -> None
             "http_config": document.get("http_config"),
             "is_root": document.get("is_root", False),
             "dependencies": document.get("dependencies", []),
+            "requires_approval": bool(document.get("requires_approval", False)),
             "created_at": utc_now(),
             "source": source,
         }
@@ -306,6 +311,18 @@ async def startup_background_services() -> None:
                 "event": "mongodb_index_setup_failed",
                 "error_code": "mongodb_index_setup_failed",
             },
+        )
+    try:
+        from app.documents.service import ensure_document_indexes, fail_stuck_documents
+        from app.share.links import ensure_share_indexes
+
+        await ensure_share_indexes()
+        await ensure_document_indexes()
+        await fail_stuck_documents()
+    except Exception:
+        logger.exception(
+            "Failed to prepare share links and documents",
+            extra={"event": "share_setup_failed", "error_code": "share_setup_failed"},
         )
     try:
         from app.services_llm_providers import ensure_default_llm_providers
@@ -765,6 +782,34 @@ async def list_projects() -> List[ProjectResponse]:
     ]
 
 
+def _restore_masked_secrets(project: ProjectCreate, stored: Dict[str, Any]) -> None:
+    """Put back MCP header and env values the client only saw masked.
+
+    Only for a server that still points to the same place. Otherwise a saved
+    token could be sent to a new address by editing the URL alone.
+    """
+    before = {server["name"]: server for server in stored.get("mcp_servers") or []}
+    for server in project.mcp_servers:
+        old = before.get(server.name) or {}
+        same_target = (old.get("url"), old.get("command"), old.get("args") or []) == (
+            server.url,
+            server.command,
+            server.args,
+        )
+        for field in ("headers", "env"):
+            values = getattr(server, field)
+            for key, value in values.items():
+                if value != SECRET_MASK:
+                    continue
+                saved = (old.get(field) or {}).get(key)
+                if not same_target or saved is None:
+                    raise BadRequestError(
+                        f"Enter the value for '{key}' of MCP server '{server.name}' again",
+                        code="mcp_secret_required",
+                    )
+                values[key] = saved
+
+
 async def update_project(
     project_api_id: str, project: ProjectCreate
 ) -> ProjectResponse:
@@ -784,6 +829,7 @@ async def update_project(
             project.llm_config.model_name = provider_model
         if not project.llm_config.model_override:
             project.llm_config.model_override = None
+    _restore_masked_secrets(project, await get_project_document(project_api_id))
     result = await projects_collection.update_one(
         {"project_api_id": project_api_id},
         {
@@ -809,15 +855,20 @@ async def update_project(
 
 
 async def delete_project(project_api_id: str) -> MessageResponse:
-    await nodes_collection.delete_many({"project_api_id": project_api_id})
-    await conversations_collection.delete_many({"project_api_id": project_api_id})
-    await node_executions_collection.delete_many({"project_api_id": project_api_id})
-    await test_runs_collection.delete_many({"project_api_id": project_api_id})
-    result = await projects_collection.delete_one({"project_api_id": project_api_id})
-    if result.deleted_count == 0:
-        raise NotFoundError(
-            f"Project {project_api_id} not found", code="project_not_found"
-        )
+    """Delete a project and everything stored for it, including user data."""
+    await get_project_document(project_api_id)
+    threads = await conversations_collection.distinct(
+        "conversation_id", {"project_api_id": project_api_id}
+    )
+    for name in (Config.AGENT_CHECKPOINT_COLLECTION, Config.AGENT_CHECKPOINT_WRITES_COLLECTION):
+        await db[name].delete_many({"thread_id": {"$in": threads}})
+    # The project goes last, so an interrupted delete can simply be repeated.
+    for name in (
+        "chat_links", "visitors", "documents", "document_chunks", "tool_actions",
+        "nodes", "node_versions", "conversations", "node_executions", "test_runs",
+        "tool_audits", "prompt_presets", "projects",
+    ):
+        await db[name].delete_many({"project_api_id": project_api_id})
     return MessageResponse(message="Project deleted successfully")
 
 
@@ -959,6 +1010,7 @@ def _build_cache_key(
     runtime: str = "javascript",
     http_config: Optional[Dict[str, Any]] = None,
     conversation_id: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> str:
     payload = json.dumps(
         {
@@ -972,6 +1024,7 @@ def _build_cache_key(
             # person making the same request would get the first one's result,
             # and their own action would never run.
             "conversation_id": conversation_id,
+            "user_id": user_id,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -1074,6 +1127,35 @@ async def list_execution_history(
     ]
 
 
+_OUTCOME_UNKNOWN = (
+    "This action was started but its result is not known. It may already have "
+    "happened. Check the other system before trying it again."
+)
+
+
+async def _claim_action(
+    action_key: str, project_api_id: str, node_name: str
+) -> Optional[Dict[str, Any]]:
+    """Reserve an action before running it. Returns the earlier record, if any.
+
+    The record is written first, so a crash between the action and saving its
+    result leaves a trace, and a repeat stops instead of acting twice.
+    """
+    try:
+        await db["tool_actions"].insert_one(
+            {
+                "_id": action_key,
+                "project_api_id": project_api_id,
+                "node_name": node_name,
+                "response": None,
+                "started_at": utc_now(),
+            }
+        )
+        return None
+    except DuplicateKeyError:
+        return await db["tool_actions"].find_one({"_id": action_key})
+
+
 async def execute_named_node(
     project_api_id: str,
     node_name: str,
@@ -1085,7 +1167,15 @@ async def execute_named_node(
     timeout_ms: Optional[int] = None,
     cache_ttl_seconds: Optional[int] = None,
     max_retries: Optional[int] = None,
+    user: Optional[Dict[str, Any]] = None,
+    action_id: Optional[str] = None,
 ) -> NodeExecutionResponse:
+    """Run one tool.
+
+    ``user`` is the verified end user, filled into HTTP tools by the server.
+    ``action_id`` names one requested action. A tool that changes something
+    runs at most once for each action_id, even if a crashed run is repeated.
+    """
     await get_project_document(project_api_id)
     node = await nodes_collection.find_one(
         {"project_api_id": project_api_id, "name": node_name}
@@ -1103,7 +1193,8 @@ async def execute_named_node(
         Config.NODE_EXECUTION_MAX_RETRIES if max_retries is None else max_retries
     )
 
-    required_inputs = set(node.get("node_schema", {}).get("inputs", {}).keys())
+    node_schema = node.get("node_schema") or {}
+    required_inputs = set(node_schema.get("inputs") or {}) - set(node_schema.get("optional") or [])
     missing_inputs = sorted(required_inputs - set(input_data.keys()))
     if missing_inputs:
         logger.warning(
@@ -1118,6 +1209,14 @@ async def execute_named_node(
     runtime = (node.get("runtime") or "javascript").lower()
     http_config = node.get("http_config")
     tool_code = node.get("tool_code") or ""
+    changes_data = bool(node.get("requires_approval")) or (
+        runtime == "http" and not is_read_only(http_config)
+    )
+    if changes_data:
+        # Never answer an action from the cache, and never repeat it on a
+        # timeout: the first attempt may have worked.
+        cache_ttl_seconds = 0
+        max_retries = 0
 
     cache_key = _build_cache_key(
         project_api_id,
@@ -1127,8 +1226,9 @@ async def execute_named_node(
         runtime=runtime,
         http_config=http_config,
         conversation_id=conversation_id,
+        user_id=(user or {}).get("id"),
     )
-    cached_response = await _get_cached_response(cache_key)
+    cached_response = None if changes_data else await _get_cached_response(cache_key)
     if cached_response:
         await _persist_execution_history(
             project_api_id=project_api_id,
@@ -1148,8 +1248,16 @@ async def execute_named_node(
     last_result: Dict[str, Any] = {"error": "Execution did not start", "success": False}
     worker_id: Optional[str] = None
     attempts = 0
+    action_key = f"{conversation_id}:{action_id}" if changes_data and action_id else None
+    if action_key:
+        earlier = await _claim_action(action_key, project_api_id, node_name)
+        if earlier and earlier.get("response"):
+            return NodeExecutionResponse.model_validate(earlier["response"])
+        if earlier:
+            last_result = {"error": _OUTCOME_UNKNOWN, "success": False}
+            attempts = 1
 
-    for attempt in range(max_retries + 1):
+    for attempt in range(0 if attempts else max_retries + 1):
         attempts = attempt + 1
         try:
             worker_result = await asyncio.wait_for(
@@ -1159,6 +1267,12 @@ async def execute_named_node(
                     input_data=input_data,
                     http_config=http_config,
                     timeout_ms=timeout_ms,
+                    user=user,
+                    idempotency_key=(
+                        hashlib.sha256(action_key.encode()).hexdigest()
+                        if action_key
+                        else None
+                    ),
                 ),
                 timeout=timeout_ms / 1000 + 5,
             )
@@ -1211,6 +1325,9 @@ async def execute_named_node(
             break
         retry_reason = last_result.get("error")
 
+    if changes_data and "timed out" in str(last_result.get("error", "")).lower():
+        last_result["error"] = _OUTCOME_UNKNOWN
+
     completed_at = utc_now()
     metadata = ExecutionMetadata(
         execution_id=f"exec_{ObjectId()}",
@@ -1233,7 +1350,13 @@ async def execute_named_node(
         metadata=metadata,
     )
 
-    await _cache_response(cache_key, response, cache_ttl_seconds)
+    if action_key:
+        await db["tool_actions"].update_one(
+            {"_id": action_key, "response": None},
+            {"$set": {"response": response.model_dump(mode="json"), "finished_at": utc_now()}},
+        )
+    if not changes_data:
+        await _cache_response(cache_key, response, cache_ttl_seconds)
     await _persist_execution_history(
         project_api_id=project_api_id,
         node_id=node["node_id"],
@@ -2190,7 +2313,13 @@ async def get_test_run(test_run_id: str) -> ProjectTestRunResponse:
     test_run = await test_runs_collection.find_one({"test_run_id": test_run_id})
     if not test_run:
         raise NotFoundError("Test run not found", code="test_run_not_found")
-    return ProjectTestRunResponse.model_validate(serialize_document(test_run))
+    # The stored run also holds worker details that are not part of the API.
+    public = {
+        key: value
+        for key, value in serialize_document(test_run).items()
+        if key not in {"request", "worker_name"}
+    }
+    return ProjectTestRunResponse.model_validate(public)
 
 
 async def get_stats() -> StatsResponse:
@@ -2370,6 +2499,12 @@ async def rollback_node_version(
                 "http_config": target_version.get("http_config"),
                 "is_root": target_version.get("is_root", False),
                 "dependencies": target_version.get("dependencies", []),
+                # Versions saved before this field existed must not switch it off.
+                **(
+                    {"requires_approval": target_version["requires_approval"]}
+                    if "requires_approval" in target_version
+                    else {}
+                ),
                 "updated_at": utc_now(),
             }
         },
@@ -2529,7 +2664,8 @@ async def simulate_project_graph(project_api_id: str) -> SimulationResponse:
                 )
             else:
                 adjacency[name_to_id[dependency]].append(node["node_id"])
-        if not node.get("tool_code", "").strip():
+        is_http = node.get("runtime") == "http"
+        if not is_http and not (node.get("tool_code") or "").strip():
             issues.append(
                 SimulationIssue(
                     level="error",

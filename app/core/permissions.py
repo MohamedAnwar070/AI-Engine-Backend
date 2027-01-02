@@ -45,6 +45,10 @@ PERMISSIONS: FrozenSet[str] = frozenset(
         "agent:read",
         "agent:approve",
         "mcp:use",
+        "links:read",
+        "links:manage",
+        "documents:read",
+        "documents:manage",
     }
 )
 

@@ -9,9 +9,9 @@ cache, retries, execution history and all three runtimes are reused.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Annotated, Any, Dict, List, Optional, Tuple, Type
 
-from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.tools import BaseTool, InjectedToolCallId, StructuredTool
 from pydantic import BaseModel, Field, create_model
 
 _TYPE_MAP: Dict[str, Any] = {
@@ -26,6 +26,7 @@ _TYPE_MAP: Dict[str, Any] = {
 # Metadata key marking a tool that needs a human decision before it runs.
 REQUIRES_APPROVAL = "requires_approval"
 TOOL_SOURCE = "source"
+_CALL_ID = "engine_tool_call_id"
 
 
 def build_args_schema(node: Dict[str, Any]) -> Type[BaseModel]:
@@ -53,20 +54,34 @@ def _to_text(result: Any, limit: int = 6000) -> str:
 
 
 def node_to_tool(
-    node: Dict[str, Any], *, project_api_id: str, conversation_id: Optional[str]
+    node: Dict[str, Any],
+    *,
+    project_api_id: str,
+    conversation_id: Optional[str],
+    user: Optional[Dict[str, Any]] = None,
 ) -> BaseTool:
     node_name = node["name"]
+    # LangGraph fills this in itself and hides it from the model. It names this
+    # one request, so a repeated run cannot perform the same action twice.
+    args_schema = create_model(
+        f"{node_name}Call",
+        __base__=build_args_schema(node),
+        **{_CALL_ID: (Annotated[str, InjectedToolCallId], Field(...))},
+    )
 
     async def _run(**kwargs: Any) -> Tuple[str, Dict[str, Any]]:
         # Imported here: app.services imports this package lazily.
         from app.services import execute_named_node
 
+        call_id = kwargs.pop(_CALL_ID, None)
         response = await execute_named_node(
             project_api_id,
             node_name,
-            kwargs,
+            {key: value for key, value in kwargs.items() if value is not None},
             source="chat",
             conversation_id=conversation_id,
+            user=user,
+            action_id=call_id,
         )
         artifact = {
             "node_name": node_name,
@@ -80,7 +95,7 @@ def node_to_tool(
         coroutine=_run,
         name=node_name,
         description=(node.get("description") or node_name)[:1000],
-        args_schema=build_args_schema(node),
+        args_schema=args_schema,
         response_format="content_and_artifact",
         metadata={
             REQUIRES_APPROVAL: bool(node.get("requires_approval", False)),
@@ -90,10 +105,16 @@ def node_to_tool(
 
 
 def nodes_to_tools(
-    nodes: List[Dict[str, Any]], *, project_api_id: str, conversation_id: Optional[str]
+    nodes: List[Dict[str, Any]],
+    *,
+    project_api_id: str,
+    conversation_id: Optional[str],
+    user: Optional[Dict[str, Any]] = None,
 ) -> List[BaseTool]:
     return [
-        node_to_tool(node, project_api_id=project_api_id, conversation_id=conversation_id)
+        node_to_tool(
+            node, project_api_id=project_api_id, conversation_id=conversation_id, user=user
+        )
         for node in nodes
     ]
 

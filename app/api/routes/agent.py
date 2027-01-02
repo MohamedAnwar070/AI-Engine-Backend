@@ -6,6 +6,7 @@ from app.agent.service import (
     describe_project_graph,
     get_run_history,
     get_run_state,
+    list_pending_approvals,
     list_project_mcp_tools,
     recover_graph_run,
     resume_graph_run,
@@ -29,7 +30,11 @@ async def resume_agent_run_route(
     principal: Principal = Depends(require_permission("agent:approve")),
 ) -> ChatResponse:
     return await resume_graph_run(
-        conversation_id, approved=request.approved, reason=request.reason, actor=principal
+        conversation_id,
+        approved=request.approved,
+        approval_id=request.approval_id,
+        reason=request.reason,
+        actor=principal,
     )
 
 
@@ -75,3 +80,10 @@ async def project_mcp_tools_route(
     _: Principal = Depends(require_permission("mcp:use")),
 ) -> List[McpToolInfo]:
     return await list_project_mcp_tools(project_api_id)
+
+
+@router.get("/api/approvals")
+async def pending_approvals_route(
+    _: Principal = Depends(require_permission("agent:approve")),
+) -> List[Dict[str, Any]]:
+    return await list_pending_approvals()
